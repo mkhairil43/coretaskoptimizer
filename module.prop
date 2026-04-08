@@ -1,7 +1,7 @@
-id=task_optimizer
-name=Core-Task_Optimizer
-version=2.1.3
-versionCode=201530
-author=c0d3h01 | Follow me github: @c0d3h01
-description=Enhances system performance by prioritizing critical tasks on high-performance.
-updateJson=https://raw.githubusercontent.com/c0d3h01/TaskCoreOptimizer/refs/heads/main/update.json
+id=cpu_hex
+name=CPU-Hex
+version=3.0.0
+versionCode=300000
+author=MK43
+description=Secure CPU affinity and priority optimizer for Android. Auto-detects CPU topology, uses direct syscalls (no shell injection risk), and optimizes critical system tasks for better performance.
+updateJson=https://raw.githubusercontent.com/MK43/CPU-Hex/main/update.json

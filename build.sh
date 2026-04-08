@@ -42,11 +42,11 @@ build_abi() {
     mkdir -p "../../bin/$ABI"
     
     # Check if the executable exists and copy it
-    if [[ -f "bin/task_optimizer" ]]; then
-        cp bin/task_optimizer "../../bin/$ABI/"
-        echo "[*] Built and copied task_optimizer for $ABI"
+    if [[ -f "bin/cpu_hex" ]]; then
+        cp bin/cpu_hex "../../bin/$ABI/"
+        echo "[*] Built and copied cpu_hex for $ABI"
     else
-        echo "[!] Error: task_optimizer not found in build/$ABI/bin/"
+        echo "[!] Error: cpu_hex not found in build/$ABI/bin/"
         echo "Contents of build/$ABI/:"
         ls -la
         echo "Contents of build/$ABI/bin/ (if exists):"

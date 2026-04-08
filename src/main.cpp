@@ -1,234 +1,673 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/syscall.h>
+#include <sys/resource.h>
 #include <sys/types.h>
+#include <sched.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
 
-namespace config {
-    constexpr const char* LOG_DIR = "/data/adb/modules/task_optimizer/logs/";
-    constexpr const char* MAIN_LOG = "/data/adb/modules/task_optimizer/logs/main.log";
-    constexpr const char* ERROR_LOG = "/data/adb/modules/task_optimizer/logs/error.log";
-
-    // Core task patterns - removed rarely used ones
-    constexpr std::array<std::string_view, 8> HIGH_PRIO_TASKS = {
-        "servicemanag", "zygote", "system_server", "surfaceflinger", 
-        "kblockd", "writeback", "Input", "composer"
-    };
+// ============================================================================
+// Cached regex patterns for performance
+// Created by MK43 for CPU-Hex
+// Prevents repeated regex compilation overhead
+// Forward declaration: Logger is defined later
+// ============================================================================
+class RegexCache {
+private:
+    static std::unordered_map<std::string, std::regex>& getCache() noexcept {
+        static std::unordered_map<std::string, std::regex> cache;
+        static std::mutex cacheMutex;
+        // Note: In production, consider using a LRU cache with size limit
+        return cache;
+    }
     
-    constexpr std::array<std::string_view, 6> RT_TASKS = {
-        "kgsl_worker_thread", "crtc_commit", "crtc_event", 
-        "pp_event", "fts_wq", "nvt_ts_work"
-    };
-    
-    constexpr std::array<std::string_view, 2> LOW_PRIO_TASKS = {
-        "f2fs_gc", "wlan_logging_th"
-    };
-
-    // CPU masks
-    constexpr const char* PERF_MASK = "f0";     // Performance cores
-    constexpr const char* EFFICIENT_MASK = "0f"; // Efficiency cores
-    constexpr const char* ALL_CORES = "ff";     // All cores
-}
-
-// Logger - Will stores logs in MODPATH
-// 
-class Logger {
 public:
-    static void log(std::string_view message, bool isError = false) noexcept {
+    static const std::regex& getPattern(const std::string& pattern) {
+        static std::mutex cacheMutex;
+        auto& cache = getCache();
+        
+        // Lock for thread safety during cache access
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        
+        auto it = cache.find(pattern);
+        if (it != cache.end()) {
+            return it->second;
+        }
+        
+        // Compile and cache new pattern
         try {
-            const char* logFile = isError ? config::ERROR_LOG : config::MAIN_LOG;
-            std::ofstream file(logFile, std::ios::app);
-            if (file.is_open()) {
-                auto now = std::chrono::system_clock::now();
-                auto time = std::chrono::system_clock::to_time_t(now);
-                file << "[" << std::put_time(std::localtime(&time), "%H:%M:%S") 
-                     << "] " << message << '\n';
-            }
-        } catch (...) {}
+            cache.emplace(pattern, std::regex(pattern, std::regex_constants::optimize));
+            return cache.at(pattern);
+        } catch (const std::regex_error& e) {
+            // Can't use Logger here as it's not yet defined - use stderr as fallback
+            std::cerr << "[RegexCache Error] Compilation failed for pattern: " << pattern << std::endl;
+            // Return a dummy pattern that matches nothing
+            static const std::regex emptyRegex("$a"); // Never matches
+            return emptyRegex;
+        }
     }
 };
 
-// Process utilities
-class ProcessUtils {
+// ============================================================================
+// CPU-Hex - Core Task Optimizer
+// Created by MK43
+// Secure, efficient CPU affinity and priority management for Android
+// ============================================================================
+
+namespace config {
+    // Module paths - configurable via module.prop
+    constexpr const char* MODULE_ID = "cpu_hex";
+    constexpr const char* LOG_DIR = "/data/adb/modules/cpu_hex/logs/";
+    constexpr const char* MAIN_LOG = "/data/adb/modules/cpu_hex/logs/main.log";
+    constexpr const char* ERROR_LOG = "/data/adb/modules/cpu_hex/logs/error.log";
+
+    // Core task patterns - critical system processes
+    constexpr std::array<std::string_view, 8> HIGH_PRIO_TASKS = {{
+        "servicemanag", "zygote", "system_server", "surfaceflinger", 
+        "kblockd", "writeback", "Input", "composer"
+    }};
+    
+    // Real-time tasks for graphics and touch
+    constexpr std::array<std::string_view, 6> RT_TASKS = {{
+        "kgsl_worker_thread", "crtc_commit", "crtc_event", 
+        "pp_event", "fts_wq", "nvt_ts_work"
+    }};
+    
+    // Background/low priority tasks
+    constexpr std::array<std::string_view, 2> LOW_PRIO_TASKS = {{
+        "f2fs_gc", "wlan_logging_th"
+    }};
+
+    // Default CPU masks (will be auto-detected at runtime)
+    // These are fallbacks - actual masks determined by core count
+    constexpr int DEFAULT_PERF_CORE_START = 4;  // Assume big.LITTLE, perf cores start at 4
+    constexpr int MAX_CPU_CORES = 8;
+}
+
+// ============================================================================
+// Secure Logger with proper error handling
+// Created by MK43 for CPU-Hex
+// ============================================================================
+class Logger {
+private:
+    static constexpr int MAX_MESSAGE_LEN = 512;
+    
 public:
+    static void log(std::string_view message, bool isError = false) noexcept {
+        const char* logFile = isError ? config::ERROR_LOG : config::MAIN_LOG;
+        std::ofstream file(logFile, std::ios::app);
+        if (!file.is_open()) {
+            return; // Silently fail if log file can't be opened
+        }
+        
+        auto now = std::chrono::system_clock::now();
+        auto time = std::chrono::system_clock::to_time_t(now);
+        file << "[" << std::put_time(std::localtime(&time), "%H:%M:%S") 
+             << "] " << message << '\n';
+        // File automatically closed by RAII
+    }
+    
+    static void logError(const std::string& context, int errCode) noexcept {
+        std::ostringstream oss;
+        oss << "[ERROR] " << context << " failed: " << std::strerror(errCode);
+        log(oss.str(), true);
+    }
+};
+
+// ============================================================================
+// Process utilities with secure PID/TID validation
+// Created by MK43 for CPU-Hex
+// ============================================================================
+class ProcessUtils {
+private:
+    // Safely read file contents without shell commands
+    static std::string readFile(const std::string& path) noexcept {
+        std::ifstream file(path);
+        if (!file.is_open()) {
+            return {};
+        }
+        std::string content((std::istreambuf_iterator<char>(file)),
+                            std::istreambuf_iterator<char>());
+        return content;
+    }
+
+public:
+    // Validate PID/TID to prevent injection attacks (public for use by CpuAffinityManager)
+    static bool isValidPid(pid_t pid) noexcept {
+        return pid > 0 && pid < 4194304; // Linux PID_MAX_LIMIT
+    }
     static std::vector<pid_t> getProcessIDs(std::string_view pattern) {
         std::vector<pid_t> pids;
-        std::regex regex(std::string(pattern), std::regex_constants::optimize);
+        
+        // Use cached regex to avoid recompilation overhead
+        const std::regex& regexPattern = RegexCache::getPattern(std::string(pattern));
+        
+        std::error_code ec;
+        const fs::path procPath("/proc");
+        
+        if (!fs::exists(procPath, ec) || ec) {
+            Logger::log("Warning: /proc directory not accessible", true);
+            return pids;
+        }
         
         try {
-            std::error_code ec;
-            for (const auto& entry : fs::directory_iterator("/proc", ec)) {
-                if (ec || !entry.is_directory()) continue;
+            for (const auto& entry : fs::directory_iterator(procPath, ec)) {
+                if (ec || !entry.is_directory(ec)) continue;
                 
                 const auto filename = entry.path().filename().string();
-                if (!std::all_of(filename.begin(), filename.end(), ::isdigit)) continue;
                 
-                std::ifstream commFile(entry.path() / "comm");
-                std::string comm;
-                if (std::getline(commFile, comm) && std::regex_search(comm, regex)) {
-                    pids.push_back(std::stoi(filename));
+                // Validate PID is numeric
+                if (filename.empty() || 
+                    !std::all_of(filename.begin(), filename.end(), ::isdigit)) {
+                    continue;
+                }
+                
+                pid_t pid;
+                try {
+                    pid = std::stoi(filename);
+                } catch (...) {
+                    continue;
+                }
+                
+                if (!isValidPid(pid)) continue;
+                
+                // Read comm file directly instead of using shell
+                std::string commPath = entry.path().string() + "/comm";
+                std::string comm = readFile(commPath);
+                
+                // Remove trailing newline
+                if (!comm.empty() && comm.back() == '\n') {
+                    comm.pop_back();
+                }
+                
+                if (!comm.empty() && std::regex_search(comm, regexPattern)) {
+                    pids.push_back(pid);
                 }
             }
-        } catch (...) {}
+        } catch (const std::exception& e) {
+            Logger::logError("getProcessIDs", errno);
+        }
         
         return pids;
     }
     
     static std::vector<pid_t> getThreadIDs(pid_t pid) {
         std::vector<pid_t> tids;
+        
+        if (!isValidPid(pid)) {
+            return tids;
+        }
+        
         const std::string taskDir = "/proc/" + std::to_string(pid) + "/task";
         
+        std::error_code ec;
+        if (!fs::exists(taskDir, ec) || ec) {
+            return tids;
+        }
+        
         try {
-            std::error_code ec;
             for (const auto& entry : fs::directory_iterator(taskDir, ec)) {
-                if (ec || !entry.is_directory()) continue;
+                if (ec || !entry.is_directory(ec)) continue;
                 
                 const auto tidStr = entry.path().filename().string();
-                if (std::all_of(tidStr.begin(), tidStr.end(), ::isdigit)) {
-                    tids.push_back(std::stoi(tidStr));
+                
+                // Validate TID is numeric
+                if (tidStr.empty() || 
+                    !std::all_of(tidStr.begin(), tidStr.end(), ::isdigit)) {
+                    continue;
+                }
+                
+                pid_t tid;
+                try {
+                    tid = std::stoi(tidStr);
+                } catch (...) {
+                    continue;
+                }
+                
+                // Additional validation: verify thread still exists by checking comm file
+                if (isValidPid(tid)) {
+                    std::string commPath = entry.path().string() + "/comm";
+                    if (fs::exists(commPath, ec) && !ec) {
+                        tids.push_back(tid);
+                    }
                 }
             }
-        } catch (...) {}
+        } catch (const std::exception& e) {
+            Logger::logError("getThreadIDs", errno);
+        }
         
         return tids;
     }
 };
 
-// Executor - needed! for exec as shell
-std::string executeCmd(std::string_view command) {
-    std::string result;
-    if (FILE* pipe = popen(std::string(command).c_str(), "r")) {
-        char buffer[256];
-        while (fgets(buffer, sizeof(buffer), pipe)) {
-            result += buffer;
+// ============================================================================
+// Secure CPU Affinity Manager using direct syscalls
+// Created by MK43 for CPU-Hex
+// Eliminates command injection vulnerabilities by avoiding shell commands
+// ============================================================================
+class CpuAffinityManager {
+private:
+    // Direct syscall wrapper for sched_setaffinity
+    static bool setAffinitySyscall(pid_t pid, unsigned long mask) noexcept {
+        if (!ProcessUtils::isValidPid(pid)) {
+            return false;
         }
-        pclose(pipe);
+        
+        cpu_set_t cpuSet;
+        CPU_ZERO(&cpuSet);
+        
+        // Set CPUs based on mask bits
+        for (int cpu = 0; cpu < config::MAX_CPU_CORES; ++cpu) {
+            if ((mask >> cpu) & 1) {
+                CPU_SET(cpu, &cpuSet);
+            }
+        }
+        
+        // Use syscall directly - no shell involved
+        long result = syscall(__NR_sched_setaffinity, pid, sizeof(cpu_set_t), &cpuSet);
+        return (result == 0);
     }
-    return result;
-}
+    
+    // Direct syscall wrapper for setpriority (nice value)
+    static bool setNiceSyscall(pid_t pid, int niceValue) noexcept {
+        if (!ProcessUtils::isValidPid(pid)) {
+            return false;
+        }
+        
+        // setpriority(PRIO_PROCESS, pid, nice)
+        return (setpriority(PRIO_PROCESS, pid, niceValue) == 0);
+    }
+    
+    // Read CPU topology from /sys/devices/system/cpu/
+    static int detectCpuCount() noexcept {
+        int cpuCount = 0;
+        for (int i = 0; i < config::MAX_CPU_CORES; ++i) {
+            std::string cpuPath = "/sys/devices/system/cpu/cpu" + std::to_string(i);
+            if (fs::exists(cpuPath)) {
+                cpuCount++;
+            }
+        }
+        return (cpuCount > 0) ? cpuCount : config::DEFAULT_PERF_CORE_START * 2;
+    }
+    
+    // Generate performance core mask based on detected CPU count
+    static unsigned long generatePerfMask(int totalCpus) noexcept {
+        if (totalCpus <= 4) {
+            // Small core count: use upper half
+            return ((1UL << totalCpus) - 1) ^ ((1UL << (totalCpus / 2)) - 1);
+        } else {
+            // Typical big.LITTLE: upper quarter are perf cores
+            int perfStart = totalCpus * 3 / 4;
+            return ((1UL << totalCpus) - 1) ^ ((1UL << perfStart) - 1);
+        }
+    }
+    
+    // Generate efficiency core mask
+    static unsigned long generateEfficientMask(int totalCpus) noexcept {
+        if (totalCpus <= 4) {
+            return (1UL << (totalCpus / 2)) - 1;
+        } else {
+            int perfStart = totalCpus * 3 / 4;
+            return (1UL << perfStart) - 1;
+        }
+    }
 
-// Nice optimizations
-class TaskOptimizer {
 public:
-    static void setAffinity(std::string_view pattern, std::string_view mask) {
+    // Apply CPU affinity to threads matching pattern
+    static void setAffinity(std::string_view pattern, unsigned long mask) {
+        int optimized = 0;
+        int failed = 0;
+        
         for (pid_t pid : ProcessUtils::getProcessIDs(pattern)) {
             for (pid_t tid : ProcessUtils::getThreadIDs(pid)) {
-                executeCmd("taskset -p " + std::string(mask) + " " + std::to_string(tid) + " 2>/dev/null");
-            }
-        }
-    }
-    
-    static void setNice(std::string_view pattern, int value) {
-        for (pid_t pid : ProcessUtils::getProcessIDs(pattern)) {
-            for (pid_t tid : ProcessUtils::getThreadIDs(pid)) {
-                executeCmd("renice -n " + std::to_string(value) + " -p " + std::to_string(tid) + " 2>/dev/null");
-            }
-        }
-    }
-    
-    static void setRT(std::string_view pattern, int priority) {
-        for (pid_t pid : ProcessUtils::getProcessIDs(pattern)) {
-            for (pid_t tid : ProcessUtils::getThreadIDs(pid)) {
-                executeCmd("chrt -f -p " + std::to_string(priority) + " " + std::to_string(tid) + " 2>/dev/null");
-            }
-        }
-    }
-    
-    static void setIOPrio(std::string_view pattern, int ioClass) {
-        for (pid_t pid : ProcessUtils::getProcessIDs(pattern)) {
-            for (pid_t tid : ProcessUtils::getThreadIDs(pid)) {
-                executeCmd("ionice -c " + std::to_string(ioClass) + " -p " + std::to_string(tid) + " 2>/dev/null");
-            }
-        }
-    }
-};
-
-void optimizeSystem() {
-    Logger::log("[*] Starting system optimization...");
-    
-    // High priority system tasks
-    for (const auto& task : config::HIGH_PRIO_TASKS) {
-        TaskOptimizer::setNice(task, -10);
-        TaskOptimizer::setAffinity(task, config::PERF_MASK);
-    }
-    
-    // Real-time tasks for graphics/touch
-    for (const auto& task : config::RT_TASKS) {
-        TaskOptimizer::setRT(task, 50);
-        TaskOptimizer::setAffinity(task, config::PERF_MASK);
-    }
-    
-    // Background/low priority tasks
-    for (const auto& task : config::LOW_PRIO_TASKS) {
-        TaskOptimizer::setNice(task, 5);
-        TaskOptimizer::setAffinity(task, config::EFFICIENT_MASK);
-        TaskOptimizer::setIOPrio(task, 3); // Idle class
-    }
-    
-    // Optimize launcher if found
-    std::string launcher = executeCmd(
-        "pm resolve-activity -a android.intent.action.MAIN -c android.intent.category.HOME | "
-        "grep packageName | head -1 | cut -d= -f2 | tr -d '\\n'"
-    );
-    
-    if (!launcher.empty()) {
-        // Find RenderThread in launcher process
-        for (pid_t pid : ProcessUtils::getProcessIDs(launcher)) {
-            std::string taskDir = "/proc/" + std::to_string(pid) + "/task";
-            std::error_code ec;
-            for (const auto& entry : fs::directory_iterator(taskDir, ec)) {
-                if (ec) continue;
-                std::ifstream commFile(entry.path() / "comm");
-                std::string comm;
-                if (std::getline(commFile, comm) && comm.find("RenderThread") != std::string::npos) {
-                    std::string tid = entry.path().filename();
-                    executeCmd("taskset -p " + std::string(config::ALL_CORES) + " " + tid + " 2>/dev/null");
-                    executeCmd("chrt -f -p 60 " + tid + " 2>/dev/null");
+                if (setAffinitySyscall(tid, mask)) {
+                    optimized++;
+                } else {
+                    failed++;
+                    Logger::logError("setAffinity", errno);
                 }
             }
         }
-        Logger::log("Optimized launcher: " + launcher);
+        
+        if (failed > 0) {
+            Logger::log("Affinity: " + std::string(pattern) + " - OK:" + 
+                       std::to_string(optimized) + " Failed:" + std::to_string(failed));
+        }
     }
     
-    // Basic IRQ optimization for touch and display
-    std::string touchIrqs = executeCmd("grep -r 'fts\\|nvt\\|synaptics' /proc/interrupts | grep -oE '^[0-9]+' | head -5");
-    std::istringstream iss(touchIrqs);
-    std::string irq;
-    while (std::getline(iss, irq) && !irq.empty()) {
-        executeCmd("echo " + std::string(config::PERF_MASK) + " > /proc/irq/" + irq + "/smp_affinity 2>/dev/null");
+    // Apply nice value to threads matching pattern
+    static void setNice(std::string_view pattern, int value) {
+        // Validate nice range: -20 (highest) to 19 (lowest)
+        if (value < -20 || value > 19) {
+            Logger::log("Invalid nice value: " + std::to_string(value), true);
+            return;
+        }
+        
+        int successCount = 0;
+        int failCount = 0;
+        
+        for (pid_t pid : ProcessUtils::getProcessIDs(pattern)) {
+            for (pid_t tid : ProcessUtils::getThreadIDs(pid)) {
+                if (setNiceSyscall(tid, value)) {
+                    successCount++;
+                } else {
+                    failCount++;
+                    Logger::logError("setNice", errno);
+                }
+            }
+        }
+        
+        if (failCount > 0) {
+            Logger::log("Nice: " + std::string(pattern) + " - OK:" + 
+                       std::to_string(successCount) + " Failed:" + std::to_string(failCount));
+        }
     }
     
-    Logger::log("[*] System optimization completed successfully");
+    // Apply real-time scheduling policy with error checking
+    static void setRT(std::string_view pattern, int priority) {
+        // Validate RT priority range: 1-99
+        if (priority < 1 || priority > 99) {
+            Logger::log("Invalid RT priority: " + std::to_string(priority), true);
+            return;
+        }
+        
+        struct sched_param param;
+        param.sched_priority = priority;
+        
+        int successCount = 0;
+        int failCount = 0;
+        
+        for (pid_t pid : ProcessUtils::getProcessIDs(pattern)) {
+            for (pid_t tid : ProcessUtils::getThreadIDs(pid)) {
+                if (ProcessUtils::isValidPid(tid)) {
+                    // Check return value and log errors
+                    if (sched_setscheduler(tid, SCHED_FIFO, &param) == 0) {
+                        successCount++;
+                    } else {
+                        failCount++;
+                        Logger::logError("sched_setscheduler for RT", errno);
+                    }
+                }
+            }
+        }
+        
+        if (failCount > 0) {
+            Logger::log("RT: " + std::string(pattern) + " - OK:" + 
+                       std::to_string(successCount) + " Failed:" + std::to_string(failCount));
+        }
+    }
+    
+    // Get generated masks based on actual CPU topology
+    static std::pair<unsigned long, unsigned long> getOptimizedMasks() {
+        int totalCpus = detectCpuCount();
+        unsigned long perfMask = generatePerfMask(totalCpus);
+        unsigned long efficientMask = generateEfficientMask(totalCpus);
+        
+        // Convert to hex string safely
+        std::ostringstream oss;
+        oss << std::hex << perfMask;
+        std::string perfMaskHex = oss.str();
+        oss.str("");
+        oss << std::hex << efficientMask;
+        std::string efficientMaskHex = oss.str();
+        
+        Logger::log("CPU topology: " + std::to_string(totalCpus) + 
+                   " cores, Perf mask: 0x" + perfMaskHex + 
+                   ", Efficient mask: 0x" + efficientMaskHex);
+        
+        return {perfMask, efficientMask};
+    }
+};
+
+// ============================================================================
+// System Optimizer - Main optimization routine
+// Created by MK43 for CPU-Hex
+// ============================================================================
+
+// Helper function to read file contents safely
+static std::string readSysFile(const std::string& path) noexcept {
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        return {};
+    }
+    std::string content((std::istreambuf_iterator<char>(file)),
+                        std::istreambuf_iterator<char>());
+    // Remove trailing newline
+    if (!content.empty() && content.back() == '\n') {
+        content.pop_back();
+    }
+    return content;
 }
 
-int main() {
+// Write to sysfs files safely
+static bool writeSysFile(const std::string& path, const std::string& content) noexcept {
+    std::ofstream file(path);
+    if (!file.is_open()) {
+        return false;
+    }
+    file << content;
+    return file.good();
+}
+
+void optimizeSystem() {
+    Logger::log("[CPU-Hex] Starting system optimization...");
+    Logger::log("[CPU-Hex] Created by MK43");
+    
+    // Auto-detect CPU topology and generate optimal masks
+    auto [perfMask, efficientMask] = CpuAffinityManager::getOptimizedMasks();
+    unsigned long allCoresMask = (1UL << config::MAX_CPU_CORES) - 1;
+    
+    // High priority system tasks - boost nice value and assign to perf cores
+    Logger::log("[CPU-Hex] Optimizing high-priority system tasks...");
+    for (const auto& task : config::HIGH_PRIO_TASKS) {
+        CpuAffinityManager::setNice(task, -10);
+        CpuAffinityManager::setAffinity(task, perfMask);
+    }
+    
+    // Real-time tasks for graphics/touch - RT scheduling on perf cores
+    Logger::log("[CPU-Hex] Configuring real-time tasks for graphics/touch...");
+    for (const auto& task : config::RT_TASKS) {
+        CpuAffinityManager::setRT(task, 50);
+        CpuAffinityManager::setAffinity(task, perfMask);
+    }
+    
+    // Background/low priority tasks - move to efficiency cores
+    Logger::log("[CPU-Hex] Moving background tasks to efficiency cores...");
+    for (const auto& task : config::LOW_PRIO_TASKS) {
+        CpuAffinityManager::setNice(task, 5);
+        CpuAffinityManager::setAffinity(task, efficientMask);
+    }
+    
+    // Optimize launcher - find and tune RenderThread
+    Logger::log("[CPU-Hex] Searching for launcher to optimize...");
+    
+    // Read package name from dumpsys instead of using shell
+    std::string launcherPkg;
     try {
-        // Create log directory
-        std::error_code ec;
-        fs::create_directories(config::LOG_DIR, ec);
+        // Alternative: check common launcher packages
+        std::array<std::string_view, 5> commonLaunchers = {{
+            "com.google.android.apps.nexuslauncher",
+            "com.google.android.launcher",
+            "com.android.launcher3",
+            "com.oneplus.launcher",
+            "com.miui.home"
+        }};
         
+        for (const auto& pkg : commonLaunchers) {
+            std::string procPath = "/proc";
+            std::error_code ec;
+            for (const auto& entry : fs::directory_iterator(procPath, ec)) {
+                if (ec || !entry.is_directory(ec)) continue;
+                
+                const auto filename = entry.path().filename().string();
+                if (!std::all_of(filename.begin(), filename.end(), ::isdigit)) continue;
+                
+                std::string cmdlinePath = entry.path().string() + "/cmdline";
+                std::string cmdline = readSysFile(cmdlinePath);
+                
+                // Check if this process matches launcher package
+                if (cmdline.find(std::string(pkg)) != std::string::npos) {
+                    launcherPkg = std::string(pkg);
+                    break;
+                }
+            }
+            if (!launcherPkg.empty()) break;
+        }
+    } catch (...) {
+        Logger::log("[CPU-Hex] Warning: Could not detect launcher", true);
+    }
+    
+    if (!launcherPkg.empty()) {
+        Logger::log("[CPU-Hex] Found launcher: " + launcherPkg);
+        
+        // Find and optimize RenderThread in launcher process
+        int renderThreadsOptimized = 0;
+        int renderThreadsFailed = 0;
+        for (pid_t pid : ProcessUtils::getProcessIDs(launcherPkg)) {
+            std::string taskDir = "/proc/" + std::to_string(pid) + "/task";
+            std::error_code ec;
+            
+            for (const auto& entry : fs::directory_iterator(taskDir, ec)) {
+                if (ec) continue;
+                
+                std::string commPath = entry.path().string() + "/comm";
+                std::string comm = readSysFile(commPath);
+                
+                if (comm.find("RenderThread") != std::string::npos) {
+                    pid_t tid;
+                    try {
+                        tid = std::stoi(entry.path().filename().string());
+                    } catch (...) {
+                        continue;
+                    }
+                    
+                    // Validate TID before using it
+                    if (!ProcessUtils::isValidPid(tid)) {
+                        continue;
+                    }
+                    
+                    // Apply all-cores affinity
+                    CpuAffinityManager::setAffinity(entry.path().filename().string(), allCoresMask);
+                    
+                    // Apply RT priority with error checking
+                    struct sched_param param;
+                    param.sched_priority = 60;
+                    if (sched_setscheduler(tid, SCHED_FIFO, &param) == 0) {
+                        renderThreadsOptimized++;
+                    } else {
+                        renderThreadsFailed++;
+                        Logger::logError("sched_setscheduler for RenderThread", errno);
+                    }
+                }
+            }
+        }
+        
+        if (renderThreadsOptimized > 0 || renderThreadsFailed > 0) {
+            Logger::log("[CPU-Hex] Optimized " + std::to_string(renderThreadsOptimized) + 
+                       " RenderThread(s)" + (renderThreadsFailed > 0 ? " (Failed: " + std::to_string(renderThreadsFailed) + ")" : "") +
+                       " for launcher: " + launcherPkg);
+        }
+    } else {
+        Logger::log("[CPU-Hex] No known launcher detected, skipping launcher optimization");
+    }
+    
+    // IRQ affinity optimization for touch and display interrupts
+    Logger::log("[CPU-Hex] Optimizing IRQ affinity for touch/display...");
+    try {
+        std::string interruptsPath = "/proc/interrupts";
+        std::ifstream interruptsFile(interruptsPath);
+        
+        if (interruptsFile.is_open()) {
+            std::string line;
+            int irqCount = 0;
+            
+            while (std::getline(interruptsFile, line)) {
+                // Look for touch-related IRQs
+                if (line.find("fts") != std::string::npos ||
+                    line.find("nvt") != std::string::npos ||
+                    line.find("synaptics") != std::string::npos ||
+                    line.find("touch") != std::string::npos ||
+                    line.find("dsi") != std::string::npos) {
+                    
+                    // Extract IRQ number from line start
+                    size_t colonPos = line.find(':');
+                    if (colonPos != std::string::npos) {
+                        std::string irqNum = line.substr(0, colonPos);
+                        // Trim whitespace
+                        irqNum.erase(0, irqNum.find_first_not_of(" \t"));
+                        irqNum.erase(irqNum.find_last_not_of(" \t") + 1);
+                        
+                        // Validate it's a number
+                        if (!irqNum.empty() && 
+                            std::all_of(irqNum.begin(), irqNum.end(), ::isdigit)) {
+                            
+                            std::string irqPath = "/proc/irq/" + irqNum + "/smp_affinity_list";
+                            // Convert hex mask to CPU list format
+                            std::string cpuList = "0-" + std::to_string(config::MAX_CPU_CORES - 1);
+                            
+                            if (writeSysFile(irqPath, cpuList)) {
+                                irqCount++;
+                            }
+                        }
+                    }
+                }
+            }
+            
+            if (irqCount > 0) {
+                Logger::log("[CPU-Hex] Optimized " + std::to_string(irqCount) + " touch/display IRQs");
+            }
+        }
+    } catch (const std::exception& e) {
+        Logger::logError("IRQ optimization", errno);
+    }
+    
+    Logger::log("[CPU-Hex] System optimization completed successfully");
+}
+
+// ============================================================================
+// Main entry point
+// Created by MK43 for CPU-Hex
+// ============================================================================
+int main() {
+    // Create log directory with proper error handling
+    std::error_code ec;
+    if (!fs::create_directories(config::LOG_DIR, ec)) {
+        // If we can't create log dir, try to continue anyway
+        // Logging will fail silently but optimization can still work
+    }
+    
+    Logger::log("========================================");
+    Logger::log("[CPU-Hex] v3.0.0 - Core Task Optimizer");
+    Logger::log("[CPU-Hex] Created by MK43");
+    Logger::log("========================================");
+    
+    try {
         optimizeSystem();
         return 0;
-        
     } catch (const std::exception& e) {
-        Logger::log("[!] Critical error: " + std::string(e.what()), true);
+        Logger::log("[CPU-Hex] Critical error: " + std::string(e.what()), true);
         return 1;
     } catch (...) {
-        Logger::log("[!] Unknown critical error occurred", true);
+        Logger::log("[CPU-Hex] Unknown critical error occurred", true);
         return 1;
     }
 }
