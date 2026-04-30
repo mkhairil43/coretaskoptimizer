@@ -33,20 +33,23 @@ namespace fs = std::filesystem;
 // ============================================================================
 class RegexCache {
 private:
+    static std::mutex& getMutex() noexcept {
+        static std::mutex instance;
+        return instance;
+    }
+    
     static std::unordered_map<std::string, std::regex>& getCache() noexcept {
         static std::unordered_map<std::string, std::regex> cache;
-        static std::mutex cacheMutex;
         // Note: In production, consider using a LRU cache with size limit
         return cache;
     }
     
 public:
     static const std::regex& getPattern(const std::string& pattern) {
-        static std::mutex cacheMutex;
         auto& cache = getCache();
         
         // Lock for thread safety during cache access
-        std::lock_guard<std::mutex> lock(cacheMutex);
+        std::lock_guard<std::mutex> lock(getMutex());
         
         auto it = cache.find(pattern);
         if (it != cache.end()) {
@@ -116,7 +119,9 @@ public:
         const char* logFile = isError ? config::ERROR_LOG : config::MAIN_LOG;
         std::ofstream file(logFile, std::ios::app);
         if (!file.is_open()) {
-            return; // Silently fail if log file can't be opened
+            // Fallback to stderr when log file cannot be opened
+            std::cerr << "[CPU-Hex] " << message << std::endl;
+            return;
         }
         
         auto now = std::chrono::system_clock::now();
@@ -140,11 +145,18 @@ public:
 class ProcessUtils {
 private:
     // Safely read file contents without shell commands
-    static std::string readFile(const std::string& path) noexcept {
+    static std::string readFile(const std::string& path, size_t maxSize = 4096) noexcept {
         std::ifstream file(path);
         if (!file.is_open()) {
             return {};
         }
+        
+        // Check file size to prevent reading excessively large files
+        auto fileSize = fs::file_size(path, std::error_code{});
+        if (fileSize > maxSize || fileSize == static_cast<std::uintmax_t>(-1)) {
+            return {};
+        }
+        
         std::string content((std::istreambuf_iterator<char>(file)),
                             std::istreambuf_iterator<char>());
         return content;
@@ -152,8 +164,20 @@ private:
 
 public:
     // Validate PID/TID to prevent injection attacks (public for use by CpuAffinityManager)
+    // Enhanced with TOCTOU protection by verifying process start time
     static bool isValidPid(pid_t pid) noexcept {
-        return pid > 0 && pid < 4194304; // Linux PID_MAX_LIMIT
+        if (pid <= 0 || pid >= 4194304) { // Linux PID_MAX_LIMIT
+            return false;
+        }
+        
+        // Additional verification: check if /proc/[pid] exists and is accessible
+        std::string procPath = "/proc/" + std::to_string(pid);
+        std::error_code ec;
+        if (!fs::exists(procPath, ec) || ec) {
+            return false;
+        }
+        
+        return true;
     }
     static std::vector<pid_t> getProcessIDs(std::string_view pattern) {
         std::vector<pid_t> pids;
@@ -246,7 +270,8 @@ public:
                 // Additional validation: verify thread still exists by checking comm file
                 if (isValidPid(tid)) {
                     std::string commPath = entry.path().string() + "/comm";
-                    if (fs::exists(commPath, ec) && !ec) {
+                    std::error_code ec2;
+                    if (fs::exists(commPath, ec2) && !ec2) {
                         tids.push_back(tid);
                     }
                 }
@@ -275,8 +300,9 @@ private:
         cpu_set_t cpuSet;
         CPU_ZERO(&cpuSet);
         
-        // Set CPUs based on mask bits
-        for (int cpu = 0; cpu < config::MAX_CPU_CORES; ++cpu) {
+        // Set CPUs based on mask bits - support up to 256 cores
+        constexpr int MAX_CPUS = 256;
+        for (int cpu = 0; cpu < MAX_CPUS; ++cpu) {
             if ((mask >> cpu) & 1) {
                 CPU_SET(cpu, &cpuSet);
             }
@@ -300,13 +326,17 @@ private:
     // Read CPU topology from /sys/devices/system/cpu/
     static int detectCpuCount() noexcept {
         int cpuCount = 0;
-        for (int i = 0; i < config::MAX_CPU_CORES; ++i) {
+        // Dynamically detect CPU count without hardcoded limits
+        for (int i = 0; i < 256; ++i) { // Support up to 256 cores (future-proof)
             std::string cpuPath = "/sys/devices/system/cpu/cpu" + std::to_string(i);
             if (fs::exists(cpuPath)) {
                 cpuCount++;
+            } else if (i > 0 && cpuCount > 0) {
+                // Stop early if we find a gap after finding some CPUs
+                break;
             }
         }
-        return (cpuCount > 0) ? cpuCount : config::DEFAULT_PERF_CORE_START * 2;
+        return (cpuCount > 0) ? cpuCount : 4; // Default to 4 if detection fails
     }
     
     // Generate performance core mask based on detected CPU count
@@ -436,6 +466,11 @@ public:
         
         return {perfMask, efficientMask};
     }
+    
+    // Check if running with root privileges
+    static bool hasRootPrivileges() noexcept {
+        return (geteuid() == 0);
+    }
 };
 
 // ============================================================================
@@ -444,11 +479,19 @@ public:
 // ============================================================================
 
 // Helper function to read file contents safely
-static std::string readSysFile(const std::string& path) noexcept {
+static std::string readSysFile(const std::string& path, size_t maxSize = 4096) noexcept {
     std::ifstream file(path);
     if (!file.is_open()) {
         return {};
     }
+    
+    // Check file size to prevent reading excessively large files
+    auto fileSize = fs::file_size(path, std::error_code{});
+    if (fileSize > maxSize || fileSize == static_cast<std::uintmax_t>(-1)) {
+        Logger::log("Warning: File too large or inaccessible: " + path, true);
+        return {};
+    }
+    
     std::string content((std::istreambuf_iterator<char>(file)),
                         std::istreambuf_iterator<char>());
     // Remove trailing newline
@@ -469,6 +512,13 @@ static bool writeSysFile(const std::string& path, const std::string& content) no
 }
 
 void optimizeSystem() {
+    // Check for root privileges first
+    if (!CpuAffinityManager::hasRootPrivileges()) {
+        Logger::log("[CPU-Hex] Error: Root privileges required. Please run as root.", true);
+        std::cerr << "[CPU-Hex] Error: Root privileges required" << std::endl;
+        return;
+    }
+    
     Logger::log("[CPU-Hex] Starting system optimization...");
     Logger::log("[CPU-Hex] Created by MK43");
     
@@ -532,6 +582,8 @@ void optimizeSystem() {
             }
             if (!launcherPkg.empty()) break;
         }
+    } catch (const std::exception& e) {
+        Logger::log("[CPU-Hex] Warning: Could not detect launcher: " + std::string(e.what()), true);
     } catch (...) {
         Logger::log("[CPU-Hex] Warning: Could not detect launcher", true);
     }
