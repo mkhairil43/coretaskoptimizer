@@ -63,12 +63,12 @@ require_new_ksu() {
 }
 
 umount_mirrors() {
-    [ -d $ORIGDIR ] || return 0
-    for i in $ORIGDIR/*; do
-        umount -l $i 2>/dev/null
+    [ -d "$ORIGDIR" ] || return 0
+    for i in "$ORIGDIR"/*; do
+        [ -e "$i" ] && umount -l "$i" 2>/dev/null
     done
-    rm -rf $ORIGDIR 2>/dev/null
-    $KSU && mount -o ro,remount $MAGISKTMP
+    rm -rf "$ORIGDIR" 2>/dev/null
+    $KSU && mount -o ro,remount "$MAGISKTMP"
 }
 
 cleanup() {
@@ -91,48 +91,52 @@ cleanup() {
 
 abort() {
     ui_print "$1"
-    rm -rf $MODPATH 2>/dev/null
+    rm -rf "$MODPATH" 2>/dev/null
     cleanup
-    rm -rf $TMPDIR 2>/dev/null
+    rm -rf "$TMPDIR" 2>/dev/null
     exit 1
 }
 
 device_check() {
-    local opt=$(getopt -o dm -- "$@") type=device
-    eval set -- "$opt"
-    while true; do
+    # Manual argument parsing to avoid eval security risks
+    local type=device
+    while [ $# -gt 0 ]; do
         case "$1" in
         -d)
-            local type=device
+            type=device
             shift
             ;;
         -m)
-            local type=manufacturer
+            type=manufacturer
             shift
             ;;
-        --)
+        *)
+            if [ -z "${checked_arg:-}" ]; then
+                checked_arg="$1"
+            fi
             shift
-            break
             ;;
-        *) abort "Invalid device_check argument $1! Aborting!" ;;
         esac
     done
-    local prop=$(echo "$1" | tr '[:upper:]' '[:lower:]')
+    
+    [ -z "${checked_arg:-}" ] && abort "Invalid device_check arguments! Aborting!"
+    
+    local prop=$(echo "$checked_arg" | tr '[:upper:]' '[:lower:]')
     for i in /system /vendor /odm /product; do
-        if [ -f $i/build.prop ]; then
+        if [ -f "$i/build.prop" ]; then
             for j in "ro.product.$type" "ro.build.$type" "ro.product.vendor.$type" "ro.vendor.product.$type"; do
-                [ "$(sed -n "s/^$j=//p" $i/build.prop 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]')" == "$prop" ] && return 0
+                [ "$(sed -n "s/^$j=//p" "$i/build.prop" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]')" == "$prop" ] && return 0
             done
-            [ "$type" == "device" ] && [ "$(sed -n "s/^"ro.build.product"=//p" $i/build.prop 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]')" == "$prop" ] && return 0
+            [ "$type" == "device" ] && [ "$(sed -n "s/^"ro.build.product"=//p" "$i/build.prop" 2>/dev/null | head -n 1 | tr '[:upper:]' '[:lower:]')" == "$prop" ] && return 0
         fi
     done
     return 1
 }
 
 cp_ch() {
-    local opt=$(getopt -o nr -- "$@") BAK=true UBAK=true FOL=false
-    eval set -- "$opt"
-    while true; do
+    # Manual argument parsing to avoid eval security risks
+    local BAK=true UBAK=true FOL=false
+    while [ $# -gt 0 ]; do
         case "$1" in
         -n)
             UBAK=false
@@ -146,35 +150,46 @@ cp_ch() {
             shift
             break
             ;;
-        *) abort "Invalid cp_ch argument $1! Aborting!" ;;
+        -*) abort "Invalid cp_ch argument $1! Aborting!" ;;
+        *)
+            if [ -z "${cp_src:-}" ]; then
+                cp_src="$1"
+            elif [ -z "${cp_dest:-}" ]; then
+                cp_dest="$1"
+            fi
+            shift
+            ;;
         esac
     done
-    local SRC="$1" DEST="$2" OFILES="$1"
-    $FOL && local OFILES=$(find $SRC -type f 2>/dev/null)
-    [ -z $3 ] && PERM=0644 || PERM=$3
+    
+    [ -z "${cp_src:-}" ] || [ -z "${cp_dest:-}" ] && abort "cp_ch requires source and destination arguments! Aborting!"
+    
+    local SRC="$cp_src" DEST="$cp_dest" OFILES="$SRC"
+    $FOL && local OFILES=$(find "$SRC" -type f 2>/dev/null)
+    [ -z "${3:-}" ] && PERM=0644 || PERM="${3:-0644}"
     case "$DEST" in
     $TMPDIR/* | $MODULEROOT/* | $NVBASE/modules/$MODID/*) BAK=false ;;
     esac
     for OFILE in ${OFILES}; do
         if $FOL; then
-            if [ "$(basename $SRC)" == "$(basename $DEST)" ]; then
-                local FILE=$(echo $OFILE | sed "s|$SRC|$DEST|")
+            if [ "$(basename "$SRC")" == "$(basename "$DEST")" ]; then
+                local FILE=$(echo "$OFILE" | sed "s|$SRC|$DEST|")
             else
-                local FILE=$(echo $OFILE | sed "s|$SRC|$DEST/$(basename $SRC)|")
+                local FILE=$(echo "$OFILE" | sed "s|$SRC|$DEST/$(basename "$SRC")|")
             fi
         else
-            [ -d "$DEST" ] && local FILE="$DEST/$(basename $SRC)" || local FILE="$DEST"
+            [ -d "$DEST" ] && local FILE="$DEST/$(basename "$SRC")" || local FILE="$DEST"
         fi
         if $BAK && $UBAK; then
-            [ ! "$(grep "$FILE$" $INFO 2>/dev/null)" ] && echo "$FILE" >>$INFO
+            [ ! "$(grep "$FILE$" "$INFO" 2>/dev/null)" ] && echo "$FILE" >>"$INFO"
             [ -f "$FILE" -a ! -f "$FILE~" ] && {
-                mv -f $FILE $FILE~
-                echo "$FILE~" >>$INFO
+                mv -f "$FILE" "$FILE~"
+                echo "$FILE~" >>"$INFO"
             }
         elif $BAK; then
-            [ ! "$(grep "$FILE$" $INFO 2>/dev/null)" ] && echo "$FILE" >>$INFO
+            [ ! "$(grep "$FILE$" "$INFO" 2>/dev/null)" ] && echo "$FILE" >>"$INFO"
         fi
-        install -D -m $PERM "$OFILE" "$FILE"
+        install -D -m "$PERM" "$OFILE" "$FILE"
     done
 }
 
@@ -197,24 +212,24 @@ install_script() {
         shift
         local INPATH=$POSTFSDATAD
         ;;
-    *) local INPATH=$SERVICED ;;
+    *) local INPATH="$SERVICED" ;;
     esac
-    [ "$(grep "#!/system/bin/sh" $1)" ] || sed -i "1i #!/system/bin/sh" $1
+    [ "$(grep "#!/system/bin/sh" "$1")" ] || sed -i "1i #!/system/bin/sh" "$1"
     local i
     for i in "MODPATH" "LIBDIR" "MODID" "INFO" "MODDIR"; do
         case $i in
-        "MODPATH") sed -i "1a $i=$NVBASE/modules/$MODID" $1 ;;
-        "MODDIR") sed -i "1a $i=\${0%/*}" $1 ;;
-        *) sed -i "1a $i=$(eval echo \$$i)" $1 ;;
+        "MODPATH") sed -i "1a $i=$NVBASE/modules/$MODID" "$1" ;;
+        "MODDIR") sed -i "1a $i=\${0%/*}" "$1" ;;
+        *) sed -i "1a $i=$(eval echo \$$i)" "$1" ;;
         esac
     done
     case $1 in
-    "$MODPATH/post-fs-data.sh" | "$MODPATH/service.sh" | "$MODPATH/uninstall.sh") sed -i "s|^MODPATH=.*|MODPATH=\$MODDIR|" $1 ;; # MODPATH=MODDIR for these scripts (located in module directory)
-    "$MODPATH/boot-completed.sh") $KSU && sed -i "s|^MODPATH=.*|MODPATH=\$MODDIR|" $1 || {
-        cp_ch -n $1 $INPATH/$MODID-$(basename $1) 0755
-        rm -f $MODPATH/boot-completed.sh
+    "$MODPATH/post-fs-data.sh" | "$MODPATH/service.sh" | "$MODPATH/uninstall.sh") sed -i "s|^MODPATH=.*|MODPATH=\$MODDIR|" "$1" ;; # MODPATH=MODDIR for these scripts (located in module directory)
+    "$MODPATH/boot-completed.sh") $KSU && sed -i "s|^MODPATH=.*|MODPATH=\$MODDIR|" "$1" || {
+        cp_ch -n "$1" "$INPATH/$MODID-$(basename "$1")" 0755
+        rm -f "$MODPATH/boot-completed.sh"
     } ;;
-    *) cp_ch -n $1 $INPATH/$(basename $1) 0755 ;;
+    *) cp_ch -n "$1" "$INPATH/$(basename "$1")" 0755 ;;
     esac
 }
 
@@ -349,10 +364,10 @@ setup_native_libs
 [ -f "$MODPATH/common/install.sh" ] && . $MODPATH/common/install.sh
 ui_print " Installing for $ARCH SDK $API device..."
 # Remove comments from files and place them, add blank line to end if not already present
-for i in $(find $MODPATH -type f -name "*.sh" -o -name "*.prop" -o -name "*.rule"); do
-    [ -f $i ] && {
-        sed -i -e "/^#/d" -e "/^ *$/d" $i
-        [ "$(tail -1 $i)" ] && echo "" >>$i
+for i in $(find "$MODPATH" -type f -name "*.sh" -o -name "*.prop" -o -name "*.rule"); do
+    [ -f "$i" ] && {
+        sed -i -e "/^#/d" -e "/^ *$/d" "$i"
+        [ "$(tail -1 "$i")" ] && echo "" >>"$i"
     } || continue
     case $i in
     "$MODPATH/boot-completed.sh") install_script -b $i ;;
@@ -371,11 +386,11 @@ for i in $(find $MODPATH -type f -name "*.sh" -o -name "*.prop" -o -name "*.rule
     esac
 done
 
-$IS64BIT || for i in $(find $MODPATH/system -type d -name "lib64"); do rm -rf $i 2>/dev/null; done
+$IS64BIT || for i in $(find "$MODPATH/system -type d -name "lib64"); do rm -rf $i 2>/dev/null; done
 [ -d "/system/priv-app" ] || mv -f $MODPATH/system/priv-app $MODPATH/system/app 2>/dev/null
 [ -d "/system/xbin" ] || mv -f $MODPATH/system/xbin $MODPATH/system/bin 2>/dev/null
 if $DYNLIB; then
-    for FILE in $(find $MODPATH/system/lib* -type f 2>/dev/null | sed "s|$MODPATH/system/||"); do
+    for FILE in $(find "$MODPATH/system/lib* -type f 2>/dev/null | sed "s|$MODPATH/system/||"); do
         [ -s $MODPATH/system/$FILE ] || continue
         case $FILE in
         lib*/modules/*) continue ;;
@@ -385,28 +400,28 @@ if $DYNLIB; then
         [ "$(ls -A $(dirname $MODPATH/system/$FILE))" ] || rm -rf $(dirname $MODPATH/system/$FILE)
     done
     # Delete empty lib folders (busybox find doesn't have this capability)
-    toybox find $MODPATH/system/lib* -type d -empty -delete >/dev/null 2>&1
+    toybox find "$MODPATH/system/lib* -type d -empty -delete >/dev/null 2>&1
 fi
 
 # Set permissions
 ui_print " "
 ui_print "[*] Setting Permissions"
 
-set_perm_recursive $MODPATH 0 0 0755 0644
+set_perm_recursive "$MODPATH" 0 0 0755 0644
 
 for i in /system/vendor /vendor /system/vendor/app /vendor/app /system/vendor/etc /vendor/etc /system/odm/etc /odm/etc /system/vendor/odm/etc /vendor/odm/etc /system/vendor/overlay /vendor/overlay; do
     if [ -d "$MODPATH$i" ] && [ ! -L "$MODPATH$i" ]; then
         case $i in
-        *"/vendor") set_perm_recursive $MODPATH$i 0 0 0755 0644 u:object_r:vendor_file:s0 ;;
-        *"/app") set_perm_recursive $MODPATH$i 0 0 0755 0644 u:object_r:vendor_app_file:s0 ;;
-        *"/overlay") set_perm_recursive $MODPATH$i 0 0 0755 0644 u:object_r:vendor_overlay_file:s0 ;;
-        *"/etc") set_perm_recursive $MODPATH$i 0 2000 0755 0644 u:object_r:vendor_configs_file:s0 ;;
+        *"/vendor") set_perm_recursive "$MODPATH$i" 0 0 0755 0644 u:object_r:vendor_file:s0 ;;
+        *"/app") set_perm_recursive "$MODPATH$i" 0 0 0755 0644 u:object_r:vendor_app_file:s0 ;;
+        *"/overlay") set_perm_recursive "$MODPATH$i" 0 0 0755 0644 u:object_r:vendor_overlay_file:s0 ;;
+        *"/etc") set_perm_recursive "$MODPATH$i" 0 2000 0755 0644 u:object_r:vendor_configs_file:s0 ;;
         esac
     fi
 done
 
-for i in $(find $MODPATH/system/vendor $MODPATH/vendor -type f -name *".apk" 2>/dev/null); do
-    chcon u:object_r:vendor_app_file:s0 $i
+for i in $(find "$MODPATH/system/vendor $MODPATH/vendor -type f -name *".apk" 2>/dev/null); do
+    chcon u:object_r:vendor_app_file:s0 "$i"
 done
 
 set_permissions

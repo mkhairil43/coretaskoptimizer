@@ -8,9 +8,9 @@ if(ANDROID)
     set(ANDROID_STL c++_shared)
 endif()
 
-# Optimized compilation flags for performance and size
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -flto -ffunction-sections -fdata-sections")
-set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--gc-sections -flto")
+# Optimized compilation flags for performance and size with security hardening
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -flto -ffunction-sections -fdata-sections -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE -pie -Wall -Wextra")
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--gc-sections -flto -Wl,-z,relro -Wl,-z,now -fPIE -pie")
 
 add_executable(cpu_hex src/main.cpp)
 
